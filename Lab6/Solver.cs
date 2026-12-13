@@ -1,0 +1,181 @@
+namespace Lab6;
+
+public enum SolutionKind { Unique, Infinite, Inconsistent, PrecisionLimit }
+public record Solution(SolutionKind Kind, double[]? X = null, int FreeCount = 0);
+
+public static class Solver
+{
+    const double Eps = 1e-12;
+    static readonly Solution Precision = new(SolutionKind.PrecisionLimit);
+
+    public static double[,] Generate(int n)
+    {
+        var a = new double[n, n+1];
+        for (int i=0; i<n; i++)
+        {
+            double sum=0;
+            for (int j=0; j<n; j++)
+                if (i!=j) sum += Math.Abs(a[i,j]=Random.Shared.Next(-5,6));
+            // Строгое диагональное преобладание гарантирует единственность решения.
+            a[i,i]=sum+Random.Shared.Next(1,6);
+            a[i,n]=Random.Shared.Next(-20,21);
+        }
+        return a;
+    }
+
+    public static Solution Solve(double[,] input, int method)
+    {
+        int n=input.GetLength(0);
+        if (n<2 || n>50 || input.GetLength(1)!=n+1)
+            throw new ArgumentException("Нужны N строк и N+1 столбцов, 2 ≤ N ≤ 50.");
+        var m=new double[n,n+1];
+        for (int i=0; i<n; i++)
+        {
+            double scale=0;
+            for (int j=0; j<n; j++) scale=Math.Max(scale,Math.Abs(input[i,j]));
+            if (scale==0) scale=1;
+            for (int j=0; j<=n; j++)
+            {
+                double v=input[i,j]/scale;
+                if (!double.IsFinite(v) || (v==0 && input[i,j]!=0)) return Precision;
+                m[i,j]=j==n ? -v : v;
+            }
+        }
+        // Выравниваем масштаб столбцов, решая систему для y[j] = scale[j] * x[j].
+        var scales=new double[n];
+        for (int j=0;j<n;j++)
+        {
+            double largest=0;
+            for (int i=0;i<n;i++) largest=Math.Max(largest,Math.Abs(m[i,j]));
+            scales[j]=largest==0 ? 1 : largest;
+            for (int i=0;i<n;i++) m[i,j]/=scales[j];
+        }
+        var answer=method switch
+        {
+            0 => Eliminate((double[,])m.Clone(),false),
+            1 => Eliminate((double[,])m.Clone(),true),
+            2 => Cramer(m),
+            _ => throw new ArgumentException("Выберите метод.")
+        };
+        if (answer.X is not { } x) return answer;
+        double maxX=x.Max(v=>Math.Abs(v));
+        if (!double.IsFinite(maxX)) return Precision;
+        for (int i=0; i<n; i++)
+        {
+            double error=-m[i,n], norm=Math.Abs(error);
+            for (int j=0; j<n; j++)
+            {
+                error+=m[i,j]*x[j];
+                norm=Math.Max(norm,Math.Abs(m[i,j])*maxX);
+            }
+            if (!double.IsFinite(error) || !double.IsFinite(norm) || Math.Abs(error)>1e-9*norm)
+                return Precision;
+        }
+        for (int j=0;j<n;j++)
+        {
+            double value=x[j]/scales[j];
+            if (!double.IsFinite(value) || (value==0 && x[j]!=0)) return Precision;
+            x[j]=value;
+        }
+        return answer;
+    }
+
+    static int Pivot(double[,] a, int row, int col)
+    {
+        int p=row;
+        for (int i=row+1; i<a.GetLength(0); i++)
+            if (Math.Abs(a[i,col])>Math.Abs(a[p,col])) p=i;
+        return p;
+    }
+
+    static void Swap(double[,] a,int i,int k)
+    {
+        for (int j=0; j<a.GetLength(1); j++)
+            (a[i,j],a[k,j])=(a[k,j],a[i,j]);
+    }
+
+    static Solution Eliminate(double[,] a,bool jordan)
+    {
+        int n=a.GetLength(0), rank=0;
+        var bounds=new double[n];
+        for (int i=0;i<n;i++) bounds[i]=Math.Abs(a[i,n]);
+        for (int col=0; col<n; col++)
+        {
+            int p=Pivot(a,rank,col);
+            // У зависимых строк после вычитания может остаться шум округления.
+            const double roundoff=8 * 2.220446049250313e-16;
+            if (Math.Abs(a[p,col])<=roundoff) continue;
+            if (Math.Abs(a[p,col])<=Eps) return Precision;
+            Swap(a,rank,p);
+            (bounds[rank],bounds[p])=(bounds[p],bounds[rank]);
+            double d=a[rank,col];
+            bounds[rank]/=Math.Abs(d);
+            for (int j=col;j<=n;j++) a[rank,j]/=d;
+            // Жордан–Гаусс обнуляет элементы и выше, и ниже ведущего.
+            for (int i=jordan?0:rank+1;i<n;i++)
+            {
+                if (i==rank) continue;
+                double f=a[i,col];
+                bounds[i]+=Math.Abs(f)*bounds[rank];
+                if (!double.IsFinite(bounds[i])) return Precision;
+                for (int j=col;j<=n;j++) a[i,j]-=f*a[rank,j];
+            }
+            rank++;
+        }
+        if (rank<n)
+        {
+            for (int i=rank;i<n;i++)
+                if (Math.Abs(a[i,n])>Eps*bounds[i])
+                    return new(SolutionKind.Inconsistent);
+            return new(SolutionKind.Infinite,FreeCount:n-rank);
+        }
+        var x=new double[n];
+        for (int i=n-1;i>=0;i--)
+        {
+            x[i]=a[i,n];
+            if (!jordan)
+                for (int j=i+1;j<n;j++) x[i]-=a[i,j]*x[j];
+        }
+        return new(SolutionKind.Unique,x);
+    }
+
+    // Храним мантиссу и степень двойки отдельно, чтобы произведение не переполнялось.
+    static (double value,int exp) Det(double[,] m,int replace)
+    {
+        int n=m.GetLength(0), exp=0;
+        var a=new double[n,n];
+        for(int i=0;i<n;i++)
+            for(int j=0;j<n;j++) a[i,j]=m[i,j==replace?n:j];
+        double value=1;
+        for(int k=0;k<n;k++)
+        {
+            int p=Pivot(a,k,k);
+            if (a[p,k]==0 || (replace<0 && Math.Abs(a[p,k])<=Eps)) return (0,0);
+            if (p!=k) { Swap(a,k,p); value=-value; }
+            double d=a[k,k];
+            int e=Math.ILogB(Math.Abs(d));
+            exp+=e;
+            value*=Math.ScaleB(d,-e);
+            for (int i=k+1;i<n;i++)
+            {
+                double f=a[i,k]/d;
+                for(int j=k+1;j<n;j++) a[i,j]-=f*a[k,j];
+            }
+        }
+        return (value,exp);
+    }
+
+    static Solution Cramer(double[,] m)
+    {
+        var d=Det(m,-1);
+        if (d.value==0) return Eliminate((double[,])m.Clone(),false); // Уточнить причину вырожденности.
+        var x=new double[m.GetLength(0)];
+        for(int i=0;i<x.Length;i++)
+        {
+            var di=Det(m,i);
+            x[i]=Math.ScaleB(di.value/d.value,di.exp-d.exp);
+        }
+        return new(SolutionKind.Unique,x);
+    }
+}
+
