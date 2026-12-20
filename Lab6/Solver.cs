@@ -1,3 +1,5 @@
+using System.Numerics;
+
 namespace Lab6;
 
 public enum SolutionKind { Unique, Infinite, Inconsistent, PrecisionLimit }
@@ -57,7 +59,8 @@ public static class Solver
             2 => Cramer(m),
             _ => throw new ArgumentException("Выберите метод.")
         };
-        if (answer.X is not { } x) return answer;
+        // При потере ведущего элемента перепроверяем ранг до масштабирования.
+        if (answer.X is not { } x) return CheckRank(input);
         double maxX=x.Max(v=>Math.Abs(v));
         if (!double.IsFinite(maxX)) return Precision;
         for (int i=0; i<n; i++)
@@ -96,38 +99,21 @@ public static class Solver
 
     static Solution Eliminate(double[,] a,bool jordan)
     {
-        int n=a.GetLength(0), rank=0;
-        var bounds=new double[n];
-        for (int i=0;i<n;i++) bounds[i]=Math.Abs(a[i,n]);
+        int n=a.GetLength(0);
         for (int col=0; col<n; col++)
         {
-            int p=Pivot(a,rank,col);
-            // У зависимых строк после вычитания может остаться шум округления.
-            const double roundoff=8 * 2.220446049250313e-16;
-            if (Math.Abs(a[p,col])<=roundoff) continue;
+            int p=Pivot(a,col,col);
             if (Math.Abs(a[p,col])<=Eps) return Precision;
-            Swap(a,rank,p);
-            (bounds[rank],bounds[p])=(bounds[p],bounds[rank]);
-            double d=a[rank,col];
-            bounds[rank]/=Math.Abs(d);
-            for (int j=col;j<=n;j++) a[rank,j]/=d;
+            Swap(a,col,p);
+            double d=a[col,col];
+            for (int j=col;j<=n;j++) a[col,j]/=d;
             // Жордан–Гаусс обнуляет элементы и выше, и ниже ведущего.
-            for (int i=jordan?0:rank+1;i<n;i++)
+            for (int i=jordan?0:col+1;i<n;i++)
             {
-                if (i==rank) continue;
+                if (i==col) continue;
                 double f=a[i,col];
-                bounds[i]+=Math.Abs(f)*bounds[rank];
-                if (!double.IsFinite(bounds[i])) return Precision;
-                for (int j=col;j<=n;j++) a[i,j]-=f*a[rank,j];
+                for (int j=col;j<=n;j++) a[i,j]-=f*a[col,j];
             }
-            rank++;
-        }
-        if (rank<n)
-        {
-            for (int i=rank;i<n;i++)
-                if (Math.Abs(a[i,n])>Eps*bounds[i])
-                    return new(SolutionKind.Inconsistent);
-            return new(SolutionKind.Infinite,FreeCount:n-rank);
         }
         var x=new double[n];
         for (int i=n-1;i>=0;i--)
@@ -137,6 +123,59 @@ public static class Solver
                 for (int j=i+1;j<n;j++) x[i]-=a[i,j]*x[j];
         }
         return new(SolutionKind.Unique,x);
+    }
+
+    // Проверяем совместность именно тех чисел, которые принял double.
+    // Общий двоичный множитель строки не влияет на её ранг.
+    static Solution CheckRank(double[,] input)
+    {
+        int n=input.GetLength(0);
+        var a=new BigInteger[n,n+1];
+        for (int i=0;i<n;i++)
+        {
+            int minPower=int.MaxValue;
+            for (int j=0;j<=n;j++)
+                if (input[i,j]!=0)
+                    minPower=Math.Min(minPower,Math.ILogB(Math.Abs(input[i,j])));
+            for (int j=0;j<=n;j++)
+            {
+                double value=input[i,j];
+                if (value==0) continue;
+                int power=Math.ILogB(Math.Abs(value));
+                // Масштабируем до 53-битной целой мантиссы без округления.
+                long mantissa=(long)Math.ScaleB(value,52-power);
+                a[i,j]=new BigInteger(mantissa) << (power-minPower);
+            }
+        }
+
+        // Исключение без дробей по схеме Барейса. Деление на предыдущий
+        // ведущий элемент точное и ограничивает рост промежуточных чисел.
+        int rank=0;
+        BigInteger previous=BigInteger.One;
+        for (int col=0;col<n;col++)
+        {
+            int pivot=rank;
+            while (pivot<n && a[pivot,col].IsZero) pivot++;
+            if (pivot==n) continue;
+            if (pivot!=rank)
+                for (int j=col;j<=n;j++)
+                    (a[pivot,j],a[rank,j])=(a[rank,j],a[pivot,j]);
+            BigInteger leading=a[rank,col];
+            for (int i=rank+1;i<n;i++)
+            {
+                for (int j=col+1;j<=n;j++)
+                    a[i,j]=(leading*a[i,j]-a[i,col]*a[rank,j])/previous;
+                a[i,col]=BigInteger.Zero;
+            }
+            previous=leading;
+            rank++;
+        }
+
+        // Полный ранг есть, но выбранный метод не смог надёжно вычислить X.
+        if (rank==n) return Precision;
+        for (int i=rank;i<n;i++)
+            if (!a[i,n].IsZero) return new(SolutionKind.Inconsistent);
+        return new(SolutionKind.Infinite,FreeCount:n-rank);
     }
 
     // Храним мантиссу и степень двойки отдельно, чтобы произведение не переполнялось.
@@ -168,7 +207,7 @@ public static class Solver
     static Solution Cramer(double[,] m)
     {
         var d=Det(m,-1);
-        if (d.value==0) return Eliminate((double[,])m.Clone(),false); // Уточнить причину вырожденности.
+        if (d.value==0) return Precision;
         var x=new double[m.GetLength(0)];
         for(int i=0;i<x.Length;i++)
         {
