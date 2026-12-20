@@ -30,6 +30,15 @@ public static class Solver
         int n=input.GetLength(0);
         if (n<2 || n>50 || input.GetLength(1)!=n+1)
             throw new ArgumentException("Нужны N строк и N+1 столбцов, 2 ≤ N ≤ 50.");
+        if (method is <0 or >2) throw new ArgumentException("Выберите метод.");
+        foreach (double value in input)
+            if (!double.IsFinite(value)) return Precision;
+
+        // Округление может сделать ненулевым даже последний ведущий элемент
+        // вырожденной системы. При строгом диагональном преобладании ранг
+        // заведомо полный, в остальных случаях проверяем его до масштабирования.
+        if (!Dominant(input) && CheckRank(input) is { } singular) return singular;
+
         var m=new double[n,n+1];
         for (int i=0; i<n; i++)
         {
@@ -56,31 +65,55 @@ public static class Solver
         {
             0 => Eliminate((double[,])m.Clone(),false),
             1 => Eliminate((double[,])m.Clone(),true),
-            2 => Cramer(m),
-            _ => throw new ArgumentException("Выберите метод.")
+            _ => Cramer(m)
         };
-        // При потере ведущего элемента перепроверяем ранг до масштабирования.
-        if (answer.X is not { } x) return CheckRank(input);
-        double maxX=x.Max(v=>Math.Abs(v));
-        if (!double.IsFinite(maxX)) return Precision;
-        for (int i=0; i<n; i++)
-        {
-            double error=-m[i,n], norm=Math.Abs(error);
-            for (int j=0; j<n; j++)
-            {
-                error+=m[i,j]*x[j];
-                norm=Math.Max(norm,Math.Abs(m[i,j])*maxX);
-            }
-            if (!double.IsFinite(error) || !double.IsFinite(norm) || Math.Abs(error)>1e-9*norm)
-                return Precision;
-        }
+        if (answer.X is not { } x) return Precision;
         for (int j=0;j<n;j++)
         {
             double value=x[j]/scales[j];
             if (!double.IsFinite(value) || (value==0 && x[j]!=0)) return Precision;
             x[j]=value;
         }
-        return answer;
+        return SmallResidual(input,x) ? answer : Precision;
+    }
+
+    static bool Dominant(double[,] a)
+    {
+        int n=a.GetLength(0);
+        for (int i=0;i<n;i++)
+        {
+            double sum=0;
+            for (int j=0;j<n;j++)
+                if (i!=j) sum+=Math.Abs(a[i,j]);
+            if (Math.Abs(a[i,i])<=sum*(1+Eps)) return false;
+        }
+        return true;
+    }
+
+    // Проверяем AX + B в исходных координатах. Общий двоичный сдвиг строки
+    // позволяет сравнивать остаток и сумму модулей без переполнения.
+    static bool SmallResidual(double[,] input,double[] x)
+    {
+        int n=x.Length;
+        for (int i=0;i<n;i++)
+        {
+            int scale=Math.ILogB(Math.Abs(input[i,n]));
+            for (int j=0;j<n;j++)
+                if (input[i,j]!=0 && x[j]!=0)
+                    scale=Math.Max(scale,Math.ILogB(Math.Abs(input[i,j]))+Math.ILogB(Math.Abs(x[j])));
+            if (scale==int.MinValue) continue;
+            double residual=Math.ScaleB(input[i,n],-scale), norm=Math.Abs(residual);
+            for (int j=0;j<n;j++)
+            {
+                if (input[i,j]==0 || x[j]==0) continue;
+                int power=Math.ILogB(Math.Abs(input[i,j]));
+                double term=Math.ScaleB(input[i,j],-power)*Math.ScaleB(x[j],power-scale);
+                residual+=term;
+                norm+=Math.Abs(term);
+            }
+            if (Math.Abs(residual)>1e-9*norm) return false;
+        }
+        return true;
     }
 
     static int Pivot(double[,] a, int row, int col)
@@ -127,16 +160,21 @@ public static class Solver
 
     // Проверяем совместность именно тех чисел, которые принял double.
     // Общий двоичный множитель строки не влияет на её ранг.
-    static Solution CheckRank(double[,] input)
+    static Solution? CheckRank(double[,] input)
     {
         int n=input.GetLength(0);
         var a=new BigInteger[n,n+1];
         for (int i=0;i<n;i++)
         {
+            // Сокращаем общую степень двойки, включая нули в конце мантисс.
             int minPower=int.MaxValue;
             for (int j=0;j<=n;j++)
                 if (input[i,j]!=0)
-                    minPower=Math.Min(minPower,Math.ILogB(Math.Abs(input[i,j])));
+                {
+                    int power=Math.ILogB(Math.Abs(input[i,j]));
+                    long mantissa=(long)Math.ScaleB(input[i,j],52-power);
+                    minPower=Math.Min(minPower,power+BitOperations.TrailingZeroCount((ulong)mantissa));
+                }
             for (int j=0;j<=n;j++)
             {
                 double value=input[i,j];
@@ -171,8 +209,7 @@ public static class Solver
             rank++;
         }
 
-        // Полный ранг есть, но выбранный метод не смог надёжно вычислить X.
-        if (rank==n) return Precision;
+        if (rank==n) return null;
         for (int i=rank;i<n;i++)
             if (!a[i,n].IsZero) return new(SolutionKind.Inconsistent);
         return new(SolutionKind.Infinite,FreeCount:n-rank);

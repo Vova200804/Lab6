@@ -14,12 +14,13 @@ public static class Tables
     static readonly CultureInfo Inv=CultureInfo.InvariantCulture;
     public static bool TryNumber(string? text,out double v)
     {
-        if (!double.TryParse(text?.Replace(',','.'),NumberStyles.Float,Inv,out v)
+        v=0;
+        if (text==null || text.Contains('\0') || !double.TryParse(text.Replace(',','.'),NumberStyles.Float,Inv,out v)
             || !double.IsFinite(v)) return false;
         if (v!=0) return true;
 
         // При потере порядка TryParse может вернуть ноль для ненулевого числа.
-        foreach(char c in text!)
+        foreach(char c in text)
         {
             if (c is 'e' or 'E') break;
             if (c is >= '1' and <= '9') return false;
